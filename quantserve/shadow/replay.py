@@ -18,6 +18,7 @@ from quantserve.shadow.anthropic import (
     openai_request_to_anthropic,
 )
 from quantserve.shadow.config import (
+    BridgeProfile,
     EndpointTarget,
     ShadowConfig,
     estimate_cost_usd,
@@ -27,7 +28,10 @@ from quantserve.shadow.config import (
     openrouter_extra_headers,
     redact_payload,
 )
-from quantserve.shadow.diff_engine import compare_outputs
+from quantserve.shadow.bridge import _infer_value_schema, apply_bridge_to_request, apply_bridge_to_response
+from quantserve.shadow.circuit_breaker import CandidateCircuitBreaker, is_outage_status
+from quantserve.shadow.diff_engine import _try_parse_json, compare_outputs
+from quantserve.shadow.log_importer import parse_uploaded_logs_universal
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 
 
@@ -118,6 +122,9 @@ async def call_candidate_once(
     extra_params: Optional[Dict[str, Any]] = None,
     max_retries_429: int = 3,
     retry_base_delay_s: float = 0.5,
+    bridge_override: Optional[BridgeProfile] = None,
+    expected_json_schema: Optional[Dict[str, Any]] = None,
+    expect_json: bool = False,
 ) -> Dict[str, Any]:
     """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching, 429 retry, and spend guard."""
     effective_timeout_s = target.resolved_timeout_s(timeout_s)
@@ -131,13 +138,42 @@ async def call_candidate_once(
     if tool_choice is not None:
         forwarded_params["tool_choice"] = tool_choice
 
+    active_bridge: Optional[BridgeProfile] = (
+        bridge_override
+        if bridge_override is not None
+        else (target.bridge if (target.bridge and target.bridge.is_active()) else None)
+    )
+    eff_messages = messages
+    eff_rf = forwarded_params.get("response_format")
+    bridge_req_repairs: List[str] = []
+    if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+        eff_messages, forwarded_params, eff_max_tok, eff_rf, bridge_req_repairs = apply_bridge_to_request(
+            active_bridge,
+            messages,
+            forwarded_params,
+            tools=tools,
+            max_tokens=forwarded_params.get("max_tokens"),
+            response_format=forwarded_params.get("response_format"),
+            force=True,
+        )
+        if eff_max_tok is not None:
+            forwarded_params["max_tokens"] = eff_max_tok
+        if eff_rf is not None:
+            forwarded_params["response_format"] = eff_rf
+        else:
+            forwarded_params.pop("response_format", None)
+
+    cache_extra = dict(forwarded_params)
+    if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+        cache_extra["_quantserve_bridge_fp"] = active_bridge.fingerprint()
+
     cache_key = make_cache_key(
         target_url,
         target.model,
-        messages,
+        eff_messages,
         tools,
         temperature,
-        extra_params=forwarded_params,
+        extra_params=cache_extra,
     )
 
     if use_cache:
@@ -171,7 +207,7 @@ async def call_candidate_once(
             headers["x-api-key"] = api_key
         post_url = target_url
         payload = openai_request_to_anthropic(
-            messages=messages,
+            messages=eff_messages,
             model=target.model,
             tools=tools,
             temperature=temperature,
@@ -185,7 +221,7 @@ async def call_candidate_once(
         payload = {
             **forwarded_params,
             "model": target.model,
-            "messages": messages,
+            "messages": eff_messages,
             "stream": False,
         }
         if tools:
@@ -243,6 +279,7 @@ async def call_candidate_once(
 
         data = resp.json()
         finish_reason: Optional[str] = None
+        reasoning_tok = 0
         if use_anthropic:
             content, tool_calls, prompt_tok, comp_tok = extract_anthropic_response(data)
             stop_reason = data.get("stop_reason")
@@ -256,10 +293,29 @@ async def call_candidate_once(
             usage = data.get("usage") or {}
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             comp_tok = int(usage.get("completion_tokens") or 0)
+            comp_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+            reasoning_tok = int(comp_details.get("reasoning_tokens") or 0)
+            if reasoning_tok == 0 and isinstance(msg, dict):
+                r_txt = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                if isinstance(r_txt, str) and r_txt.strip():
+                    reasoning_tok = max(1, len(r_txt) // 4)
             content = str((msg or {}).get("content") or "")
             tool_calls = (msg or {}).get("tool_calls") or []
             if not isinstance(tool_calls, list):
                 tool_calls = []
+
+        bridge_resp_repairs: List[str] = []
+        if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+            content, tool_calls, bridge_resp_repairs = apply_bridge_to_response(
+                active_bridge,
+                content,
+                tool_calls,
+                tools=tools,
+                expected_schema=expected_json_schema,
+                response_format=eff_rf,
+                expect_json=expect_json,
+                force=True,
+            )
 
         cost_usd = estimate_cost_usd(
             model=target.model,
@@ -281,11 +337,13 @@ async def call_candidate_once(
             "e2e_ms": e2e_ms,
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
+            "reasoning_tokens": reasoning_tok,
             "finish_reason": finish_reason,
             "cost_usd": cost_usd,
             "error": None,
             "untested_reason": None,
             "from_cache": False,
+            "bridge_repairs": bridge_req_repairs + bridge_resp_repairs,
         }
         if use_cache:
             cached_payload = (
@@ -385,6 +443,8 @@ async def mirror_capture_to_candidates(
     use_cache: Optional[bool] = None,
     limiter: Optional[CandidateConcurrencyLimiter] = None,
     timeout_s: Optional[float] = None,
+    circuit_breaker: Optional[Any] = None,
+    update_circuit_breaker: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run candidate(s) against a captured primary request and persist deterministic diffs."""
     targets = candidates if candidates is not None else config.candidates
@@ -399,12 +459,54 @@ async def mirror_capture_to_candidates(
         forwarded = extract_forwarded_request_params(extra_params)
 
         # Serve cache hits immediately without consuming a candidate concurrency slot
+        cand_bridge = cand.bridge if (cand.bridge and cand.bridge.is_active()) else None
+        p_parsed, _ = _try_parse_json(primary_content or "")
+        row_schema = _infer_value_schema(p_parsed) if isinstance(p_parsed, dict) else None
+        expect_json = p_parsed is not None
+
         res: Optional[Dict[str, Any]] = None
         if effective_use_cache:
-            ck = make_cache_key(t_url, cand.model, messages, tools, temperature, extra_params=forwarded)
+            ck_messages = messages
+            ck_extra = dict(forwarded)
+            if cand_bridge is not None:
+                ck_messages, ck_extra, ck_mt, ck_rf, _ = apply_bridge_to_request(
+                    cand_bridge,
+                    messages,
+                    ck_extra,
+                    tools=tools,
+                    max_tokens=ck_extra.get("max_tokens"),
+                    response_format=ck_extra.get("response_format"),
+                    force=True,
+                )
+                if ck_mt is not None:
+                    ck_extra["max_tokens"] = ck_mt
+                if ck_rf is not None:
+                    ck_extra["response_format"] = ck_rf
+                else:
+                    ck_extra.pop("response_format", None)
+                ck_extra["_quantserve_bridge_fp"] = cand_bridge.fingerprint()
+            ck = make_cache_key(t_url, cand.model, ck_messages, tools, temperature, extra_params=ck_extra)
             cached = store.get_cached_response(ck)
             if cached is not None:
                 res = {**cached, "from_cache": True}
+
+        if res is None:
+            cb_key = f"{cand.label}|{normalize_v1_url(cand.base_url)}"
+            if circuit_breaker is not None and circuit_breaker.is_open(cb_key):
+                res = {
+                    "ok": False,
+                    "status": 503,
+                    "content": "",
+                    "tool_calls": [],
+                    "ttft_ms": None,
+                    "e2e_ms": 0.0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cost_usd": 0.0,
+                    "error": "Skipped — candidate circuit breaker open (cooldown)",
+                    "untested_reason": "candidate_cooldown",
+                    "from_cache": False,
+                }
 
         if res is None:
             async def _invoke() -> Dict[str, Any]:
@@ -419,6 +521,8 @@ async def mirror_capture_to_candidates(
                     timeout_s=cand.resolved_timeout_s(base_timeout),
                     redact_pii=config.redact_pii,
                     extra_params=extra_params,
+                    expected_json_schema=row_schema,
+                    expect_json=expect_json,
                 )
 
             if limiter is not None:
@@ -449,6 +553,21 @@ async def mirror_capture_to_candidates(
                 res = await _invoke()
 
         assert res is not None
+        if circuit_breaker is not None and update_circuit_breaker and res.get("untested_reason") != "candidate_cooldown":
+            cb_key = f"{cand.label}|{normalize_v1_url(cand.base_url)}"
+            if res.get("ok"):
+                circuit_breaker.record_success(cb_key)
+            elif (
+                res.get("untested_reason")
+                in {"candidate_unavailable", "candidate_unreachable", "candidate_timeout", "candidate_busy"}
+                or is_outage_status(res.get("status") if isinstance(res.get("status"), int) else None)
+            ):
+                circuit_breaker.record_failure(
+                    cb_key,
+                    failure_threshold=config.circuit_breaker_failures,
+                    cooldown_s=config.circuit_breaker_cooldown_s,
+                    reason=str(res.get("error") or f"HTTP {res.get('status')}"),
+                )
         content_to_store = redact_payload(res["content"]) if config.redact_pii else res["content"]
         tc_to_store = redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"]
 
@@ -469,6 +588,10 @@ async def mirror_capture_to_candidates(
             candidate_finish_reason=res.get("finish_reason"),
             candidate_completion_tokens=int(res.get("completion_tokens") or 0),
             candidate_http_status=res.get("status"),
+            candidate_reasoning_tokens=int(res.get("reasoning_tokens") or 0),
+            candidate_max_tokens=forwarded.get("max_tokens") or forwarded.get("max_completion_tokens"),
+            tools_schema=tools,
+            response_format=(extra_params or {}).get("response_format"),
         )
         store.upsert_shadow_result(
             capture_id=capture_id,
@@ -511,15 +634,36 @@ async def replay_captures(
     concurrency: Optional[int] = None,
     use_cache: Optional[bool] = None,
     on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
+    on_start: Optional[Callable[[List[str]], None]] = None,
+    circuit_breaker: Optional[Any] = None,
+    capture_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Replay captured production requests against a candidate model (primary is NEVER re-billed)."""
     rows = store.iter_captures_for_replay(
         only_diverged=only_diverged,
         candidate_label=source_candidate_label,
-        limit=limit,
+        limit=None if capture_ids else limit,
     )
+    if capture_ids:
+        want = set(capture_ids)
+        rows = [r for r in rows if r["id"] in want]
+        if limit is not None and limit > 0:
+            rows = rows[:limit]
     if not rows:
         return {"replayed": 0, "cache_hits": 0, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
+
+    if on_start is not None:
+        try:
+            on_start([str(r["id"]) for r in rows])
+        except Exception:
+            pass
+
+    # Always guard replay batches with a circuit breaker so a dead local server is not hammered 14-40x
+    eff_breaker = (
+        circuit_breaker
+        if circuit_breaker is not None
+        else (CandidateCircuitBreaker() if config.circuit_breaker_failures > 0 else None)
+    )
 
     # When replaying diverged cases (typically after a prompt/server/param fix), bypass stale cache
     # by default unless the caller explicitly asked to reuse cache.
@@ -545,6 +689,8 @@ async def replay_captures(
                 candidates=[candidate],
                 extra_params=row.get("extra_params"),
                 use_cache=effective_use_cache,
+                circuit_breaker=eff_breaker,
+                update_circuit_breaker=True,
             )
             outcome = res[0]
             completed += 1
@@ -557,150 +703,19 @@ async def replay_captures(
 
     outcomes = list(await asyncio.gather(*(_replay_row(r) for r in rows)))
     cache_hits = sum(1 for o in outcomes if o.get("from_cache"))
+    cooldown_skipped = sum(1 for o in outcomes if o.get("failure_type") == "candidate_cooldown")
     return {
         "replayed": len(outcomes),
         "cache_hits": cache_hits,
+        "cooldown_skipped": cooldown_skipped,
         "candidate": candidate.label,
         "summary": store.get_summary(candidate.label, config.monthly_request_volume),
     }
 
 
 def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl") -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Parse uploaded JSONL/JSON/CSV logs, skipping malformed lines and returning (rows, warnings)."""
-    text = raw_text.strip()
-    if not text:
-        return [], []
-
-    rows: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-    if filename.lower().endswith(".csv"):
-        try:
-            reader = csv.DictReader(io.StringIO(text))
-            for idx, row in enumerate(reader, start=2):
-                prompt = row.get("prompt") or row.get("input") or row.get("user") or ""
-                expected = row.get("expected_content") or row.get("response") or row.get("output") or row.get("primary_output") or ""
-                if not prompt:
-                    warnings.append(f"Row {idx}: missing prompt/input/user column")
-                    continue
-                if not str(expected).strip():
-                    warnings.append(f"Row {idx}: missing baseline response (response/expected_content/output column); skipped")
-                    continue
-                msgs = []
-                if row.get("system"):
-                    msgs.append({"role": "system", "content": row["system"]})
-                msgs.append({"role": "user", "content": prompt})
-                rows.append(
-                    {
-                        "messages": msgs,
-                        "expected_content": expected,
-                        "primary_model": row.get("model") or "uploaded-baseline",
-                    }
-                )
-        except Exception as exc:
-            warnings.append(f"CSV parse error: {exc}")
-        return rows, warnings
-
-    # Support single JSON array files (e.g. .json) as well as line-delimited JSONL
-    if text.startswith("["):
-        try:
-            arr = json.loads(text)
-            if isinstance(arr, list):
-                raw_items = [(i + 1, item) for i, item in enumerate(arr)]
-            else:
-                raw_items = []
-        except json.JSONDecodeError as exc:
-            return [], [f"Invalid JSON array: {exc}"]
-    else:
-        raw_items = []
-        for lineno, raw_line in enumerate(text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                warnings.append(f"Line {lineno}: invalid JSON ({exc.msg})")
-                continue
-            if not isinstance(obj, dict):
-                warnings.append(f"Line {lineno}: expected JSON object")
-                continue
-            raw_items.append((lineno, obj))
-
-    for lineno, obj in raw_items:
-        if not isinstance(obj, dict):
-            warnings.append(f"Record {lineno}: expected JSON object")
-            continue
-        if "messages" in obj and isinstance(obj["messages"], list):
-            msgs = obj["messages"]
-        elif "prompt" in obj:
-            msgs = [{"role": "user", "content": str(obj["prompt"])}]
-        elif "input" in obj:
-            msgs = [{"role": "user", "content": str(obj["input"])}]
-        else:
-            warnings.append(f"Line {lineno}: missing 'messages', 'prompt', or 'input'")
-            continue
-
-        expected = (
-            obj.get("expected_content")
-            or obj.get("primary_content")
-            or obj.get("response")
-            or obj.get("output")
-            or ""
-        )
-        expected_tool_calls = obj.get("expected_tool_calls") or obj.get("tool_calls") or []
-        if not isinstance(expected_tool_calls, list):
-            expected_tool_calls = []
-
-        # QA-19: Support transcript-only JSONL records where the baseline is the trailing assistant turn
-        if not str(expected).strip() and not expected_tool_calls:
-            if len(msgs) >= 2 and isinstance(msgs[-1], dict) and str(msgs[-1].get("role") or "").lower() == "assistant":
-                last_asst = msgs[-1]
-                asst_content = str(last_asst.get("content") or "")
-                asst_tools = last_asst.get("tool_calls") or []
-                if not isinstance(asst_tools, list):
-                    asst_tools = []
-                if asst_content.strip() or asst_tools:
-                    expected = asst_content
-                    expected_tool_calls = asst_tools
-                    msgs = msgs[:-1]
-
-        if not str(expected).strip() and not expected_tool_calls:
-            warnings.append(
-                f"Line {lineno}: missing baseline response (provide 'response'/'expected_content' or end 'messages' with an 'assistant' turn); skipped"
-            )
-            continue
-
-        # Preserve forwarded generation params from uploaded JSONL (either nested extra_params or top-level)
-        upload_extras = extract_forwarded_request_params(obj.get("extra_params") if isinstance(obj.get("extra_params"), dict) else None)
-        for pkey in (
-            "response_format",
-            "tool_choice",
-            "stop",
-            "top_p",
-            "seed",
-            "parallel_tool_calls",
-            "frequency_penalty",
-            "presence_penalty",
-            "reasoning_effort",
-            "logit_bias",
-            "max_tokens",
-            "max_completion_tokens",
-        ):
-            if pkey in obj and obj[pkey] is not None and pkey not in upload_extras:
-                upload_extras[pkey] = obj[pkey]
-        rows.append(
-            {
-                "id": obj.get("id"),
-                "messages": msgs,
-                "tools": obj.get("tools"),
-                "temperature": obj.get("temperature"),
-                "extra_params": upload_extras or None,
-                "expected_content": str(expected),
-                "expected_tool_calls": expected_tool_calls,
-                "primary_model": str(obj.get("model") or obj.get("primary_model") or "uploaded-baseline"),
-            }
-        )
-    return rows, warnings
+    """Parse uploaded real-world LLM logs (JSONL, pretty JSON, CSV, Batch, Anthropic, Claude Code, Codex, Hermes)."""
+    return parse_uploaded_logs_universal(raw_text, filename=filename)
 
 
 def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[Dict[str, Any]]:
