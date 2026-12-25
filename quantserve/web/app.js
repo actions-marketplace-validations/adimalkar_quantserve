@@ -139,6 +139,8 @@
       );
     }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const reviewCnt = Number(s.needs_review || 0);
+    const reviewPart = reviewCnt > 0 ? ` · ${reviewCnt} needs review` : "";
     const incompatCnt = Number(s.incompatible || 0);
     const incompatPart = incompatCnt > 0 ? ` · ${incompatCnt} incompatible` : "";
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
@@ -158,9 +160,13 @@
     }
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
+    const sb = s.self_baseline;
+    const sbPart = (sb && sb.compared > 0 && sb.relative_parity_pct != null)
+      ? ` · vs Primary A/A ${Number(sb.parity_pct).toFixed(1)}% (${Number(sb.relative_parity_pct).toFixed(0)}% of ceiling)`
+      : "";
     $("kpi-sub-parity").textContent = queuedCnt > 0
-      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
-      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
+      ? `${s.compared} tested (${s.matched} matched${slowPart}${reviewPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart}${reviewPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${sbPart}${queuedPart}`;
 
     // 1-Click Auto-Bridge button / active badge
     const bridgeRow = $("kpi-bridge-row");
@@ -328,7 +334,7 @@
     });
 
     if (!state.selectedId && items.length > 0) {
-      const firstIssue = items.find((it) => it.diff_status === "diverged" || it.diff_status === "error");
+      const firstIssue = items.find((it) => it.diff_status === "diverged" || it.diff_status === "needs_review" || it.diff_status === "error");
       selectCapture((firstIssue || items[0]).id);
     }
   }
@@ -1201,6 +1207,21 @@
       showToast(e.message);
     }
   });
+
+  const baselineBtn = $("btn-run-baseline");
+  if (baselineBtn) {
+    baselineBtn.addEventListener("click", async () => {
+      showToast("Running Primary vs Primary A/A self-baseline…");
+      try {
+        const res = await api("/api/baseline", { method: "POST", body: JSON.stringify({}) });
+        const pct = res.summary ? res.summary.parity_pct : 0;
+        showToast(`Primary A/A Self-Baseline: ${pct}% across ${res.replayed} capture(s)`);
+        await refreshAll();
+      } catch (e) {
+        showToast(e.message);
+      }
+    });
+  }
 
   $("btn-run-judge").addEventListener("click", async () => {
     showToast("Running opt-in AI Judge on ambiguous text diffs…");
